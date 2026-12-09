@@ -1,0 +1,329 @@
+// Offline copy of Rugs Email on this PC. No mail rules here: it only keeps what the server sent and replays it when there is no connection.
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
+const YEAR = 365 * 86400000;
+const KEEP_FIRST = new Set(['attachment', 'img', 'inlineImg']);            // never change, so the saved copy is used first
+const KEEP = new Set(['boot', 'list', 'more', 'thread', 'getSetting', 'imList', 'dirUsers', 'scheduledList', ...KEEP_FIRST]);
+const h = s => crypto.createHash('sha1').update(String(s)).digest('hex');
+// "Never left this PC" errors only. Anything else may already have reached the server, so it is never resent by itself.
+const NOT_SENT = /ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_ADDRESS_UNREACHABLE|ERR_PROXY_CONNECTION_FAILED/;
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST, GET, OPTIONS' };
+
+const DAY = 86400000, CHECK_EVERY = 3 * DAY, FORGET_AFTER = 14 * DAY;
+module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: userBusy = () => false, lock = require('./seal').seal(null), log = () => {} }) {
+  const file = (...p) => path.join(dir, ...p);
+  /* 9 Dec 2026 (audit P0-5): every saved file is locked with this PC user's key (seal.js); old plain files still open */
+  const raw = f => lock.open(fs.readFileSync(f)).toString('utf8');
+  const read = f => { try { return JSON.parse(raw(f)); } catch (e) { if (e && e.code !== 'ENOENT') { log('unreadable ' + path.basename(f) + ': ' + e.message); try { fs.renameSync(f, f + '.corrupt'); } catch {} } return null; } };   /* 9 Dec 2026: a damaged file is kept as .corrupt, not overwritten */
+  const write = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.tmp', lock.seal(Buffer.isBuffer(v) ? v : JSON.stringify(v))); fs.renameSync(f + '.tmp', f); };
+  const reply = (text, status = 200) => new Response(text, { status, headers: { 'content-type': 'application/json', ...CORS } });
+  const sessions = read(file('sessions.json')) || {};                      // sign-in (hashed) -> person's folder
+  /* 9 Dec 2026 (audit P0-4): saved mail is shown only if the server said yes to this person in the last 3 days.
+     A refused sign-in (401) only forgets that sign-in: the mail stays locked on disk until the person signs in again
+     (an old key sent at start-up must not delete a year of saved mail). Mail of someone not let in for 14 days, or who signs out, is deleted. */
+  const checked = read(file('checked.json')) || {};
+  let checkedT = null; const saveChecked = () => { if (!checkedT) checkedT = setTimeout(() => { checkedT = null; try { write(file('checked.json'), checked); } catch {} }, 2000); };
+  const ok = user => { const was = checked[user] || 0; checked[user] = Date.now(); if (Date.now() - was > 600000) saveChecked(); };
+  const fresh3 = user => Date.now() - (checked[user] || 0) < CHECK_EVERY;
+  const gone = new Set();                                                    // signed out during this run: late downloads are dropped
+  const tokens = new Map();                                                  // person's folder -> newest sign-in seen (memory only, never on disk)
+  const stores = new Map();
+  const store = user => {
+    if (!stores.has(user)) stores.set(user, read(file(user, 'list.json')) || { threads: {}, messages: {}, activity: {}, mailboxes: [], now: 0 });
+    return stores.get(user);
+  };
+  const keyOf = (user, p) => { const { token, action, ...rest } = p; return file(user, action, h(JSON.stringify(rest, Object.keys(rest).sort())) + '.json'); };
+  /* 9 Dec 2026 (P1-4): removing a conversation also removes its messages, activity, saved thread and attachment files */
+  const drop = (user, s, k) => {
+    const t = s.threads[k]; delete s.threads[k]; if (!t) return;
+    const same = x => x.mailbox + '|' + x.gmail_thread_id === k;
+    for (const [mk, m] of Object.entries(s.messages)) if (same(m)) {
+      for (const a of m.attachments || []) if (a && a.name) { const ap = attP(m, a), { size, ...plain } = ap; for (const q of size ? [ap, plain] : [plain]) { try { fs.rmSync(keyOf(user, q), { force: true }); } catch {} } }
+      delete s.messages[mk];
+    }
+    for (const [ak, a] of Object.entries(s.activity)) if (same(a)) delete s.activity[ak];
+    try { fs.rmSync(keyOf(user, { action: 'thread', mailbox: t.mailbox, threadId: t.gmail_thread_id }), { force: true }); } catch {}
+  };
+  /* 9 Dec 2026 (audit P0-6): two files of the same name in one mail are saved apart, by size (the server picks by size too).
+     A name used once keeps its old key, so nothing already saved is downloaded again. */
+  const attP = (m, a) => { const p = { action: 'attachment', mailbox: m.mailbox, gmailId: m.gmail_id, name: a.name };
+    if (a.size && (m.attachments || []).filter(x => x && x.name === a.name).length > 1) p.size = a.size; return p; };
+  const merge = (user, j, full) => {
+    const s = store(user);
+    if (full && (j.threads || []).length) {   // a mail that moved away from this person must not stay on the PC list
+      const got = new Set(j.threads.map(t => t.mailbox + '|' + t.gmail_thread_id)), oldest = Math.min(...j.threads.map(t => Date.parse(t.last_msg_at) || Date.now()));
+      for (const [k, t] of Object.entries(s.threads)) if (!got.has(k) && Date.parse(t.last_msg_at) > oldest) drop(user, s, k);
+    }
+    /* 9 Dec 2026 (P1-5): mail older than 1 year leaves this PC */
+    for (const [k, t] of Object.entries(s.threads)) if (Date.now() - (Date.parse(t.last_msg_at) || Date.now()) > YEAR) drop(user, s, k);
+    for (const t of j.threads || []) s.threads[t.mailbox + '|' + t.gmail_thread_id] = t;
+    for (const m of j.messages || []) s.messages[m.mailbox + '|' + m.gmail_id] = m;
+    for (const a of j.activity || []) s.activity[[a.mailbox, a.gmail_thread_id, a.at, a.kind, a.user_id].join('|')] = a;
+    if (j.mailboxes) s.mailboxes = j.mailboxes;
+    if (j.history_days) s.history_days = j.history_days;
+    if (j.now) s.now = j.now;
+    saveLater(user);
+  };
+  /* 9 Dec 2026 (audit P1-7, step 1): the big list file is written in the background and at most once every 5 s,
+     not in full on every check - so the window and tray no longer freeze while it is saved. */
+  const dirty = new Set(); let saveT = null, saving = false;
+  const saveLater = user => { dirty.add(user); if (!saveT) saveT = setTimeout(saveNow, 5000); };
+  async function saveNow() {
+    saveT = null; if (saving) { saveT = setTimeout(saveNow, 1000); return; } saving = true;
+    try { for (const u of [...dirty]) { dirty.delete(u); const s = stores.get(u); if (!s) continue; const f = file(u, 'list.json');
+      await fs.promises.mkdir(path.dirname(f), { recursive: true }); await fs.promises.writeFile(f + '.tmp', lock.seal(JSON.stringify(s))); await fs.promises.rename(f + '.tmp', f); } }
+    catch {} finally { saving = false; }
+  }
+  const saved = (user, p) => {
+    if (p.action === 'list' || p.action === 'more') {
+      const s = store(user); if (!Object.keys(s.threads).length) return null;
+      const threads = Object.values(s.threads).filter(t => p.action === 'list' || Date.parse(t.last_msg_at) < p.before);
+      const ids = new Set(threads.map(t => t.mailbox + '|' + t.gmail_thread_id)), of = o => Object.values(o).filter(x => ids.has(x.mailbox + '|' + x.gmail_thread_id));
+      return JSON.stringify({ threads, messages: of(s.messages), activity: of(s.activity), mailboxes: s.mailboxes, history_days: s.history_days, now: s.now });
+    }
+    try { return raw(keyOf(user, p)); } catch { return null; }
+  };
+
+  // Signed out or refused by the server: this person's saved mail is deleted from the PC.
+  const wipe = u => { if (!u) return; gone.add(u); log('saved mail deleted for ' + u); dirty.delete(u); stores.delete(u); fs.rmSync(file(u), { recursive: true, force: true }); try { fs.rmSync(file('_img'), { recursive: true, force: true }); } catch {}   /* 1.8.5: saved pictures leave with the mail */
+    for (const [k, v] of Object.entries(sessions)) if (v === u) delete sessions[k];
+    delete checked[u]; tokens.delete(u); write(file('checked.json'), checked);
+    write(file('sessions.json'), sessions); for (const L of [hot, cold]) for (let i = L.length - 1; i >= 0; i--) if (L[i].user === u) { waiting.delete(L[i].k); bytes.known -= L[i].est; L.splice(i, 1); } };
+  // 401: only this sign-in is forgotten; the saved mail stays locked until the person signs in again.
+  const refuse = (tk, u) => { if (sessions[tk]) { delete sessions[tk]; write(file('sessions.json'), sessions); log('sign-in refused for ' + (u || '?')); }
+    if (u && tokens.get(u) && h(tokens.get(u)) === tk) tokens.delete(u); };
+  // At start: people not let in for 14 days (removed or left) lose the mail saved on this PC.
+  const forgetOld = () => { try { for (const n of fs.readdirSync(dir, { withFileTypes: true })) if (n.isDirectory() && /^[0-9a-f]{16}$/.test(n.name) && Date.now() - (checked[n.name] || 0) > FORGET_AFTER) {
+    if (!checked[n.name]) { checked[n.name] = Date.now(); saveChecked(); continue; }   // folder from before 1.8.1: the clock starts now
+    wipe(n.name); } } catch {} };
+
+  async function api(req) {
+    if (req.method === 'OPTIONS') return net(req).catch(() => new Response(null, { status: 204, headers: CORS }));
+    const body = Buffer.from(await req.arrayBuffer());
+    const send = () => net(new Request(req.url, { method: req.method, headers: req.headers, body: body.length ? body : undefined }));
+    let p; try { p = JSON.parse(body.toString()); } catch { return send(); }
+    const tk = p.token ? h(p.token) : '';
+    let user = sessions[tk];
+    if (user && p.token) tokens.set(user, p.token);
+    if (p.action === 'logout') { wipe(user); delete sessions[tk]; write(file('sessions.json'), sessions); return send(); }
+    const may = user && fresh3(user);   // saved copy may be shown
+    if (may && KEEP_FIRST.has(p.action)) { const c = saved(user, p); if (c) return reply(c); }
+    // Open from this PC straight away. The server is asked quietly; the app's next check brings the changes.
+    if (may && p.action === 'list' && !p.since) {
+      const c = saved(user, p);
+      if (c) {
+        send().then(async r => { if (r.status === 403 && /deactivated/i.test(await r.clone().text().catch(() => ''))) wipe(user); else if (r.status === 401) refuse(tk, user); else if (r.ok) { const j = await r.json(); if (!j.error) { ok(user); merge(user, j, true); download(user, new URL(req.url), p.token, j); } } }).catch(() => {});
+        return reply(c);
+      }
+    }
+    if (may && p.action === 'more') { const r = (store(user).reached || {})[p.box]; if (r && p.before > r) { const c = saved(user, p); if (c) return reply(c); } }
+    let res, err;
+    try { res = await send(); } catch (e) { err = e; }
+    if (p.action === 'send' && err && user && NOT_SENT.test(String(err.message))) {
+      const { token, ...mail } = p;
+      /* 9 Dec 2026 (audit P0-5): the sign-in is never written in the Outbox; the newest one is added when it goes */
+      write(file('outbox', h(user + JSON.stringify(mail)) + '.json'), { url: req.url, p: mail, user, at: Date.now() });   // same mail twice = one copy
+      return reply(JSON.stringify({ error: 'No internet. Saved in Outbox, it will go by itself. Do not send it again' }));
+    }
+    if (res && res.status === 401 && tk) refuse(tk, user);
+    /* 9 Dec 2026 (audit P0-4): the server says this person is deactivated (403) - their saved mail leaves this PC at once */
+    if (res && res.status === 403 && user) { const t = await res.clone().text().catch(() => ''); if (/deactivated/i.test(t)) wipe(user); }
+    if (res && res.ok && user) ok(user);
+    if (!res || res.status >= 500) {                                        // no internet, or the office server is off
+      const c = user && KEEP.has(p.action) ? (may ? saved(user, p) : null) : null;
+      if (!c && user && !may && KEEP.has(p.action) && err) return reply(JSON.stringify({ error: 'No internet. Mail saved on this PC opens again after the app reaches the server once (checked every 3 days).' }));
+      if (c) return reply(c);
+      if (err) throw err;
+      return res;
+    }
+    if (!res.ok || !(KEEP.has(p.action) || p.action === 'login')) return res;
+    const text = await res.text();
+    try {
+      const j = JSON.parse(text);
+      if (j && !j.error) {
+        const me = j.me || j.user;
+        if (me && me.id) { user = h(me.id).slice(0, 16); gone.delete(user); ok(user); const t = j.token || p.token; if (t) { tokens.set(user, t); sessions[h(t)] = user; write(file('sessions.json'), sessions); } }
+        if (user) {
+          if (p.action === 'list' || p.action === 'more') {
+            if (p.action === 'more') { const s = store(user); s.reached = s.reached || {}; s.reached[p.box] = Math.min(s.reached[p.box] || p.before, p.before); saveLater(user); }
+            merge(user, j, p.action === 'list' && !p.since); download(user, new URL(req.url), p.token, j, p.action === 'list' && !!p.since); }
+          else if (KEEP.has(p.action) && !j.partial) write(keyOf(user, p), Buffer.from(text));
+        }
+      }
+    } catch {}
+    return reply(text, res.status);
+  }
+
+  /* 1.8.5 (9 Dec 2026): saving mail on this PC is FAST and NEW MAIL GOES FIRST.
+     - two lanes: mail of the last 2 days (and every new mail the app receives) is saved first, always, even while the person works;
+       older mail follows, newest first.
+     - several at a time: 4 when nobody is using the PC, 1 while somebody is working (it never stops completely any more -
+       1.8.0-1.8.4 stopped while the app was in use, so on a busy PC it said 12, 14, 35 hours left).
+     - progress like Outlook: how many, how many MB of how many, time left from the real speed. */
+  const RECENT = 2 * DAY;
+  const hot = [], cold = [], waiting = new Set(); let busy = false, running = 0, done = 0, failsRow = 0;
+  const bytes = { done: 0, known: 0, threadAvg: 60000, startAt: 0, windowBytes: [], spent: 0 };
+  const fresh = q => { try { const m = fs.statSync(keyOf(q.user, q.p)).mtimeMs; return !q.stamp || m >= Date.parse(q.stamp); } catch { return false; } };
+  const add = (q, front) => { const k = keyOf(q.user, q.p); if (waiting.has(k) || fresh(q)) return; waiting.add(k); q.k = k;
+    q.est = q.p.action === 'attachment' ? (+q.size || 0) : 0; bytes.known += q.est;
+    if (front) hot.push(q); else cold.push(q); };
+  const left = () => hot.length + cold.length;
+  function download(user, url, token, j, isNew) {
+    const api = url.origin + url.pathname.replace(/\/rugs-mail(-list)?$/, '/rugs-mail');
+    const now = Date.now(), at = t => Date.parse(t.last_msg_at) || 0;
+    const recent = new Map((j.threads || []).filter(t => now - at(t) < YEAR).map(t => [t.mailbox + '|' + t.gmail_thread_id, t]));
+    const ord = [...recent.values()].sort((x, y) => at(y) - at(x));                               // newest first
+    for (const t of ord) add({ user, api, token, stamp: t.last_msg_at, p: { action: 'thread', mailbox: t.mailbox, threadId: t.gmail_thread_id } }, isNew || now - at(t) < RECENT);
+    for (const m of j.messages || []) { const t = recent.get(m.mailbox + '|' + m.gmail_thread_id); if (!t) continue;
+      for (const a of m.attachments || []) if (a && a.name) add({ user, api, token, size: a.size, p: attP(m, a) }, isNew || now - at(t) < RECENT); }
+    cold.sort((x, y) => (Date.parse(y.stamp || 0) || 0) - (Date.parse(x.stamp || 0) || 0));
+    run();
+  }
+  const width = () => userBusy() ? 1 : 4;              // how many at once
+  const gap = () => userBusy() ? 600 : 80;             // pause between two files of one worker (ms)
+  function run() {
+    if (!bytes.startAt && left()) bytes.startAt = Date.now();
+    busy = left() > 0 || running > 0;
+    while (running < width() && left()) { running++; worker().finally(() => { running--; if (left()) run(); else if (!running) finish(); }); }
+  }
+  function finish() { waiting.clear(); done = 0; bytes.done = 0; bytes.known = 0; bytes.startAt = 0; bytes.windowBytes = []; failsRow = 0; busy = false; }
+  async function worker() {
+    while (left()) {
+      if (running > width()) return;                     // the person started working: fewer workers
+      const q = hot.length ? hot.shift() : cold.shift();
+      waiting.delete(q.k); bytes.known -= q.est;
+      if (fresh(q)) { done++; continue; }
+      try {
+        const tok = tokens.get(q.user) || q.token;   // the newest sign-in, not the one from when the mail was queued
+        const r = await net(new Request(q.api, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...q.p, token: tok }) }));
+        if (r.status === 403 && /deactivated/i.test(await r.clone().text().catch(() => ''))) { wipe(q.user); continue; }
+        if (r.status === 401) { refuse(h(tok), q.user); for (const L of [hot, cold]) for (let i = L.length - 1; i >= 0; i--) if (L[i].user === q.user) { waiting.delete(L[i].k); bytes.known -= L[i].est; L.splice(i, 1); } continue; }
+        const text = await r.text();
+        if (r.ok && !gone.has(q.user)) { const j = JSON.parse(text); if (!j.error && !j.partial) { write(q.k, Buffer.from(text));
+          if (q.p.size) { const { size, ...plain } = q.p, pf = keyOf(q.user, plain); if (!fs.existsSync(pf)) write(pf, Buffer.from(text)); } }
+          failsRow = 0;
+          const n = Buffer.byteLength(text); bytes.done += n; bytes.windowBytes.push([Date.now(), n]);
+          if (q.p.action === 'thread') bytes.threadAvg = Math.round(bytes.threadAvg * 0.9 + n * 0.1); }
+        else if (r.status >= 500 || r.status === 429) failsRow++;
+      } catch { failsRow++; }
+      done++;
+      if (failsRow >= 5) { for (const L of [hot, cold]) { for (const x of L) waiting.delete(x.k); L.length = 0; } bytes.known = 0; return; }   // server or internet is down: try again after the next receive
+      if (running < width()) run();                   // the person stopped working: speed up again at once
+      await new Promise(ok => setTimeout(ok, failsRow ? 3000 : gap()));
+    }
+  }
+  /* what is left, in bytes: files we know the size of + mails at the average mail size seen so far */
+  function progressNow() {
+    const n = left() + running; if (!n) return null;
+    const threadsLeft = hot.concat(cold).filter(q => q.p.action === 'thread').length;
+    const remain = bytes.known + threadsLeft * bytes.threadAvg;
+    const cut = Date.now() - 60000; bytes.windowBytes = bytes.windowBytes.filter(x => x[0] >= cut);
+    const recentB = bytes.windowBytes.reduce((s, x) => s + x[1], 0), span = Math.max(5, Math.min(60, (Date.now() - Math.max(bytes.startAt, cut)) / 1000));
+    const rate = recentB / span;                                                 // bytes per second over the last minute
+    const minutes = rate > 0 ? Math.ceil(remain / rate / 60) : null;
+    return { done, total: done + n, newFirst: hot.length, mbDone: bytes.done / 1048576, mbTotal: (bytes.done + remain) / 1048576, minutes, working: userBusy() };
+  }
+
+  /* 9 Dec 2026 (audit P0-5): files saved before 1.8.1 are locked once, slowly in the background (one file at a time) */
+  async function migrate(pause = () => new Promise(r => setTimeout(r, 20))) {
+    if (!lock.on) return 0; let n = 0;
+    const walk = async d => { let es; try { es = await fs.promises.readdir(d, { withFileTypes: true }); } catch { return; }
+      for (const e of es) { const f = path.join(d, e.name);
+        if (e.isDirectory()) { if (e.name !== '_app') await walk(f); continue; }
+        if (!/\.json$/.test(e.name)) continue;
+        try { const b = await fs.promises.readFile(f); if (lock.locked(b)) continue; await fs.promises.writeFile(f + '.tmp', lock.seal(b)); await fs.promises.rename(f + '.tmp', f); n++; } catch {}
+        while (userBusy()) await new Promise(r => setTimeout(r, 5000));
+        await pause(); } };
+    await walk(dir); if (n) log('locked ' + n + ' old saved files'); return n;
+  }
+  const list = d => { try { return fs.readdirSync(file(d)).filter(f => f.endsWith('.json')); } catch { return []; } };
+  let flushing = false;
+  async function flush(notify = () => {}) {
+    if (flushing) return; flushing = true;
+    /* 9 Dec 2026 (P1-2): a mail still marked .sending was cut off mid-send - it may have gone, so it is never sent again by itself */
+    for (const n of (() => { try { return fs.readdirSync(file('outbox')).filter(x => x.endsWith('.sending')); } catch { return []; } })()) {
+      const m = read(file('outbox', n)); if (m) { write(file('outbox-failed', n.replace(/\.sending$/, '')), { ...m, problem: 'the app closed while sending - check Sent before sending again' }); notify(`Outbox mail "${m.p.subject}": check Sent before sending again`); }
+      fs.rmSync(file('outbox', n), { force: true });
+    }
+    for (const name of list('outbox')) {
+      const f0 = file('outbox', name), m = read(f0); if (!m) continue;
+      const token = (m.user && tokens.get(m.user)) || m.p.token;   // older Outbox files still carry one
+      if (!token) continue;                                          // wait until the person has signed in on this run
+      const f = f0 + '.sending'; try { fs.renameSync(f0, f); } catch { continue; }
+      let problem;
+      try {
+        const r = await net(new Request(m.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...m.p, token }) }));
+        /* 9 Dec 2026 (audit P1-3): sign-in ended - the mail stays in the Outbox and goes after the next sign-in */
+        if (r.status === 401) { if (m.user) tokens.delete(m.user); try { fs.renameSync(f, f0); } catch {} continue; }
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || j.error) problem = j.error || 'server error ' + r.status;
+      } catch (e) { if (NOT_SENT.test(String(e.message))) { try { fs.renameSync(f, f0); } catch {} break; } problem = 'connection broke, check Sent before sending again'; }
+      if (problem) { write(file('outbox-failed', name), { ...m, problem }); notify(`Outbox mail "${m.p.subject}" not sent: ${problem}`); }
+      else notify(`Outbox mail "${m.p.subject}" sent`);
+      fs.rmSync(f, { force: true });
+    }
+    flushing = false;
+  }
+  const outbox = () => ['outbox', 'outbox-failed'].flatMap(d => list(d).map(n => read(file(d, n))).filter(Boolean)
+    .map(m => `${d === 'outbox' ? 'Waiting' : 'NOT SENT'}: ${m.p.subject || '(no subject)'}  to  ${m.p.to}${m.problem ? '  (' + m.problem + ')' : ''}`));
+  /* 9 Dec 2026 (audit P1-3): the Outbox window lists, opens, retries and deletes these */
+  const okId = id => /^(outbox|outbox-failed)\/[0-9a-f]{40}\.json$/.test(String(id));
+  const outboxItems = () => ['outbox', 'outbox-failed'].flatMap(d => list(d).map(n => { const m = read(file(d, n)); if (!m) return null; const { token, ...p } = m.p || {};
+    return { id: d + '/' + n, waiting: d === 'outbox', subject: p.subject || '(no subject)', to: p.to || '', cc: p.cc || '', at: m.at || 0, problem: m.problem || '', p }; }).filter(Boolean));
+  const outboxRetry = id => { if (!okId(id)) return false; const [d, n] = id.split('/'); const m = read(file(d, n)); if (!m) return false;
+    const { problem, ...rest } = m; write(file('outbox', n), rest); if (d !== 'outbox') fs.rmSync(file(d, n), { force: true }); return true; };
+  const outboxDelete = id => { if (!okId(id)) return false; const [d, n] = id.split('/'); fs.rmSync(file(d, n), { force: true }); return true; };
+
+  // The app's own page files: newest from the internet, saved copy when offline.
+  async function site(req) {
+    const u = new URL(req.url), f = file('_app', h(u.pathname));
+    try {
+      const r = await net(req);
+      if (r.status !== 200) return r;
+      const buf = Buffer.from(await r.arrayBuffer());
+      /* 9 Dec 2026 (audit P2-3): the page keeps the server's own headers (security policy, cache), online and offline */
+      const head = {}; r.headers.forEach((v, k) => { if (!/^(content-encoding|content-length|transfer-encoding|connection|set-cookie)$/i.test(k)) head[k] = v; });
+      if (!head['content-type']) head['content-type'] = 'text/html';
+      try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.tmp', buf); fs.renameSync(f + '.tmp', f); write(f + '.type', head); } catch (e) { log('page not saved: ' + e.message); }   /* 9 Dec 2026 (P2-4): disk full must not serve the old page */
+      return new Response(buf, { headers: head });
+    } catch (e) {
+      try { const t = read(f + '.type'); return new Response(fs.readFileSync(f), { headers: typeof t === 'string' ? { 'content-type': t } : t }); } catch { throw e; }
+    }
+  }
+
+  /* 1.8.5: PICTURES IN MAILS. A picture a mail has shown once is kept on this PC (locked like the rest), so on a weak or
+     broken line the mail still shows it instead of a broken box (Shubham / Jatin, 9 Dec). The saved copy is used first
+     (pictures in a sent mail do not change), up to 5 MB each; pictures not shown for 60 days are removed. Nothing is
+     fetched for mails nobody opened (some pictures tell the sender that the mail was read). */
+  const PIC_MAX = 5 * 1048576, PIC_DAYS = 60 * DAY;
+  async function pic(req) {
+    const f = file('_img', h(req.url));
+    try { const b = lock.open(fs.readFileSync(f)); const t = read(f + '.type'); try { const n = new Date(); fs.utimesSync(f, n, n); } catch {}
+      return new Response(b, { headers: { 'content-type': typeof t === 'string' ? t : 'image/png', 'cache-control': 'max-age=86400' } }); } catch {}
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 60000);
+    try {
+      const r = await net(new Request(req.url, { method: 'GET', headers: req.headers, signal: ctl.signal }));
+      const type = r.headers.get('content-type') || '';
+      if (r.status !== 200 || !/^image\//i.test(type)) return r;
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length && buf.length <= PIC_MAX) { try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.tmp', lock.seal(buf)); fs.renameSync(f + '.tmp', f); write(f + '.type', type); } catch (e) { log('picture not saved: ' + e.message); } }
+      return new Response(buf, { status: 200, headers: { 'content-type': type } });
+    } finally { clearTimeout(to); }
+  }
+  const prunePics = () => { try { const d = file('_img'); for (const n of fs.readdirSync(d)) { const f = path.join(d, n); try { if (Date.now() - fs.statSync(f).mtimeMs > PIC_DAYS) fs.rmSync(f, { force: true }); } catch {} } } catch {} };
+
+  forgetOld(); setTimeout(prunePics, 120000);
+  return {
+    handle(req) {
+      const host = new URL(req.url).host;
+      if (host === apiHost) return api(req);
+      if (host === siteHost && req.method === 'GET') return site(req);
+      if (req.method === 'GET' && /^https?:/.test(req.url) && (/\bimage\//.test(req.headers.get('accept') || '') && !/text\/html/.test(req.headers.get('accept') || ''))) return pic(req);
+      return net(req);
+    },
+    flush, outbox, outboxItems, outboxRetry, outboxDelete, saveNow, migrate,
+    signedIn: () => tokens.size > 0,
+    saveAllNow() { clearTimeout(saveT); saveT = null; clearTimeout(checkedT); checkedT = null; try { write(file('checked.json'), checked); } catch {} for (const u of [...dirty]) { dirty.delete(u); const s = stores.get(u); if (s) try { write(file(u, 'list.json'), s); } catch {} } },   // on quit: written before the app closes
+    idle: () => !busy,
+    progress: progressNow
+  };
+};

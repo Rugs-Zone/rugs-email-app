@@ -1,0 +1,18 @@
+{
+  "name": "rugs-email",
+  "productName": "Rugs Email",
+  "version": "1.8.5",
+  "description": "Rugs Creation team mail",
+  "author": "Rugs Creation",
+  "main": "main.js",
+  "scripts": { "check": "node --check main.js && node --check offline.js && node --check preload.js && node --check seal.js && node --check pst.js && node --check ui.js && node --check outbox.js && node --check outbox-preload.js" },
+  "build": {
+    "appId": "com.rugscreation.email",
+    "files": ["main.js", "offline.js", "icon.png", "ui.js", "pst.js", "pst.ps1", "seal.js", "preload.js", "outbox-preload.js", "outbox.html", "outbox.js"],
+    "win": { "icon": "build/icon.png" },
+    "nsis": { "oneClick": true, "perMachine": false, "artifactName": "Rugs-Email-Setup.${ext}" },
+    "publish": [ { "provider": "github", "owner": "Rugs-Zone", "repo": "rugs-email-app" } ]
+  },
+  "dependencies": { "electron-updater": "6.8.11" },
+  "devDependencies": { "electron": "45.6.1", "electron-builder": "26.18.0" }
+}

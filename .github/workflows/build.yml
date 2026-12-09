@@ -1,0 +1,26 @@
+# Builds the Windows installer on GitHub's Windows machines and puts it in a DRAFT release.
+# A draft is invisible to the PCs: nothing updates until a person presses Publish on the release page.
+name: Build Rugs Email for Windows
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npm run check
+      - run: npx electron-builder --win nsis --x64 --publish never
+      - name: Draft release with the installer
+        shell: bash
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          V=$(node -p "require('./package.json').version")
+          gh release view "v$V" >/dev/null 2>&1 || gh release create "v$V" --draft --title "Rugs Email $V" --notes "Built by GitHub from this repo. Draft: PCs update only after it is published."
+          gh release upload "v$V" dist/Rugs-Email-Setup.exe dist/Rugs-Email-Setup.exe.blockmap dist/latest.yml --clobber
