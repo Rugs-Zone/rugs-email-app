@@ -78,6 +78,17 @@ function create() {
 
 // Download progress (taskbar bar + small strip at the bottom).
 let progressWas = null;
+let upd = null;
+function showUpd(text, frac) {
+  upd = text ? { text, frac } : null;
+  try { if (tray) tray.setToolTip(text ? 'Rugs Email - ' + text : 'Rugs Email'); } catch {}
+  try { if (win && !win.isDestroyed()) { if (upd && frac != null) win.setProgressBar(Math.max(0, Math.min(1, frac))); else if (!upd) win.setProgressBar(-1);
+    win.webContents.executeJavaScript(`(() => { let d = document.getElementById('rz-upd'); const t = ${JSON.stringify(text || '')};
+      if (!t) { if (d) d.remove(); return; }
+      if (!d) { d = document.createElement('div'); d.id = 'rz-upd'; d.setAttribute('role', 'status'); d.setAttribute('aria-live', 'polite');
+        d.style.cssText = 'position:fixed;left:12px;bottom:34px;z-index:2147483000;background:#107c10;color:#fff;padding:4px 12px;border-radius:4px;font:12px Segoe UI,sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.25);pointer-events:none'; document.body.appendChild(d); }
+      d.textContent = t; })()`).catch(() => {}); } } catch {}
+}
 function progress() {
   const p = store.progress();
   /* 1.8.5: Outlook-style - how many, MB of MB, time left (from the real speed of the last minute) */
@@ -85,7 +96,7 @@ function progress() {
   const tl = m => m == null ? 'working out time left' : m < 1 ? 'less than a minute left' : m >= 60 ? 'about ' + Math.floor(m / 60) + ' h ' + (m % 60) + ' min left' : 'about ' + m + ' min left';
   const text = p ? `Saving mail on this PC: ${p.done.toLocaleString('en-IN')} of ${p.total.toLocaleString('en-IN')} · ${mb(p.mbDone)} of ${mb(p.mbTotal)} · ${tl(p.minutes)}${p.working ? ' (slower while you work)' : ''}` : '';
   if (text === progressWas) return; progressWas = text;   // audit P2-1: nothing sent to the page while nothing changes
-  win.setProgressBar(p ? p.done / p.total : -1);
+  if (!upd) win.setProgressBar(p ? p.done / p.total : -1);
   win.webContents.executeJavaScript(`(() => { let d = document.getElementById('rz-save'); const t = ${JSON.stringify(text)};
     if (!t) { if (d) d.remove(); return; }
     if (!d) { d = document.createElement('div'); d.id = 'rz-save'; d.style.cssText = 'position:fixed;right:12px;bottom:34px;z-index:9999;background:var(--brand,#0f6cbd);color:var(--onbrand,#fff);padding:3px 12px;border-radius:4px;font:12px Segoe UI,sans-serif;pointer-events:none;forced-color-adjust:auto'; document.body.appendChild(d); }
@@ -176,7 +187,7 @@ async function checkUpdate() {
   const r = await require('electron-updater').autoUpdater.checkForUpdates().catch(() => null);
   if (!r) note('Could not check for a new version. Try again later.');
   else if (r.updateInfo.version === app.getVersion()) note('You have the latest version ' + app.getVersion());
-  else note('Downloading version ' + r.updateInfo.version);
+  else note('Downloading version ' + r.updateInfo.version + ' - see the green bar at the bottom left');
 }
 // The File and Send / Receive tabs inside the page open these menus.
 function ribbonMenu(which) {
@@ -219,7 +230,7 @@ const BOOT = `(() => { /* the mail page writes its document again after loading 
   /* 1.8.5: LIVE DESKTOP PARTS - desk/live.js on the Rugs Email site, loaded only by this app (the browser never loads it).
      Fixes to the desktop look and buttons reach every PC with an ordinary push - no new version, no restart. A copy is kept
      on this PC by the offline store, so it also runs without internet. Only a file that starts with the agreed first line is run. */
-  try { window.RZ_DESK = '1.8.5'; fetch('/desk/live.js', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').then(t => { if (!t || !t.startsWith('/* rugs-desk-live')) return;
+  try { window.RZ_DESK = '1.8.6'; fetch('/desk/live.js', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').then(t => { if (!t || !t.startsWith('/* rugs-desk-live')) return;
     const s = document.createElement('script'); s.textContent = t; (document.head || document.documentElement).appendChild(s); }).catch(e => bad('live', e)); } catch (e) { bad('live', e); }
   tick(); })()`;
 function onPage(e, what, a, b) {
@@ -307,7 +318,16 @@ else {
     powerMonitor.on('resume', () => setTimeout(() => { store.flush(note); receive(); }, 5000));   /* 9 Dec 2026 (audit P2-7) */ setInterval(() => store.flush(note), 30000); setInterval(progress, 3000);
     if (app.isPackaged) { // new app versions: downloaded quietly, installed when the app is quit
       const { autoUpdater } = require('electron-updater');
-      autoUpdater.on('error', () => {});
+      /* 1.8.6: show the download of a new version, like Outlook - in the status bar, on the taskbar button and in the tray */
+      let upVer = '';
+      autoUpdater.on('error', e => { if (upd) { log('update download stopped: ' + (e && e.message || e)); showUpd('New version download stopped - it will try again by itself', null); setTimeout(() => showUpd('', null), 60000); } });
+      autoUpdater.on('update-available', i => { upVer = i.version; showUpd('New version ' + upVer + ' found - downloading...', 0); });
+      autoUpdater.on('download-progress', p => {
+        const mb = b => (b / 1048576).toFixed(b >= 10485760 ? 0 : 1);
+        const sp = p.bytesPerSecond ? ' \u00b7 ' + (p.bytesPerSecond >= 1048576 ? (p.bytesPerSecond / 1048576).toFixed(1) + ' MB/s' : Math.round(p.bytesPerSecond / 1024) + ' KB/s') : '';
+        const left = p.bytesPerSecond ? Math.ceil((p.total - p.transferred) / p.bytesPerSecond / 60) : null;
+        showUpd('Downloading new version ' + (upVer || '') + ': ' + mb(p.transferred) + ' of ' + mb(p.total) + ' MB (' + Math.floor(p.percent) + '%)' + sp + (left != null ? ' \u00b7 about ' + (left < 1 ? 'a minute' : left + ' min') + ' left' : ''), p.percent / 100);
+      });
       /* 9 Dec 2026: a new version downloads quietly, then installs and restarts BY ITSELF once nobody has touched the PC
          for 2 minutes and nothing is being written (no open compose/dialog, no text in quick reply, no PST export). */
       let ready = null, timer = null;
@@ -321,6 +341,7 @@ else {
       };
       autoUpdater.on('update-downloaded', i => {
         if (ready) return; ready = i.version;
+        showUpd('New version ' + i.version + ' downloaded - it installs by itself when the PC is not used for 2 minutes', 1);
         try { new Notification({ title: 'Rugs Email ' + i.version + ' is ready', body: 'It will restart by itself when the PC is not used for 2 minutes. Your mail is kept.' }).show(); } catch {}
         timer = setInterval(tryInstall, 15000);
       });

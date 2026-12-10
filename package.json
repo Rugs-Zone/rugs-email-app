@@ -1,7 +1,7 @@
 {
   "name": "rugs-email",
   "productName": "Rugs Email",
-  "version": "1.8.5",
+  "version": "1.8.6",
   "description": "Rugs Creation team mail",
   "author": "Rugs Creation",
   "main": "main.js",
