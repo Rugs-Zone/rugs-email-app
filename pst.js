@@ -28,6 +28,8 @@ function prepare(dir, token, mailbox, work, keyHex) {
       /* 9 Dec 2026 (audit P0-6): same name twice in one mail -> each file by its own size (as offline.js saves it) */
       const plain = { mailbox: m.mailbox, gmailId: m.gmail_id, name: a.name }, dup = a.size && (m.attachments || []).filter(x => x && x.name === a.name).length > 1;
       const got = (dup && read(key(dir, user, 'attachment', { ...plain, size: a.size }))) || read(key(dir, user, 'attachment', plain));
+      /* 1.8.7: a saved attachment may be a pointer to the one shared copy (blobs.js) */
+      if (got && got.v === 2) { const e = require('./blobs').expand(path.join(dir, user), got, b => lock.open(b)); if (e) Object.assign(got, e); }
       if (!got || !got.b64) { noFile++; continue; }
       const f = path.join(work, 'a', String(++n), safe(a.name));
       fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, Buffer.from(got.b64, 'base64')); atts.push(f);

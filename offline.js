@@ -32,6 +32,32 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     return stores.get(user);
   };
   const keyOf = (user, p) => { const { token, action, ...rest } = p; return file(user, action, h(JSON.stringify(rest, Object.keys(rest).sort())) + '.json'); };
+  /* 1.8.7 (15 Dec 2026): attachments and pictures inside mails are kept ONCE per person (blobs.js). A mail's own file is
+     only a pointer. Same file in 40 mails = 1 copy. Already-saved files are reused without downloading them again. */
+  const B = require('./blobs');
+  const BLOB_TYPES = new Set(['attachment', 'inlineImg']);
+  const idxs = new Map();                                                     // person -> { map: {"name|bytes": [sha, mime]}, t }
+  const idx = user => { if (!idxs.has(user)) idxs.set(user, { map: read(file(user, '_blobs', 'index.json')) || {}, t: null }); return idxs.get(user); };
+  const idxSave = user => { const I = idx(user); if (!I.t) I.t = setTimeout(() => { I.t = null; try { write(file(user, '_blobs', 'index.json'), I.map); } catch {} }, 10000); };
+  const blobBytes = new Map();                                                // person -> bytes in _blobs (counted at start, then kept up to date)
+  /* save an answer for an attachment / picture: bytes once, pointer for the mail. Returns the NEW bytes put on disk. */
+  function putBlob(user, f, text, mtime) {
+    let j; try { j = JSON.parse(text); } catch { write(f, Buffer.from(text)); return Buffer.byteLength(text); }
+    if (!j || typeof j.b64 !== 'string' || !j.b64) { write(f, Buffer.from(text)); return Buffer.byteLength(text); }
+    const buf = Buffer.from(j.b64, 'base64'), s = B.sha(buf), bf = B.blobPath(file(user), s);
+    let added = 0;
+    if (!fs.existsSync(bf)) { const packed = B.pack(buf, j.mime); write(bf, packed); added = packed.length; blobBytes.set(user, (blobBytes.get(user) || 0) + added); }
+    if (mtime) { try { const st = fs.statSync(bf); if (st.mtimeMs < mtime) fs.utimesSync(bf, new Date(mtime), new Date(mtime)); } catch {} }
+    write(f, { v: 2, sha: s, name: j.name, mime: j.mime, n: buf.length, ...(j.rebuilt ? { rebuilt: true } : {}) });   // write() turns it into JSON
+    if (j.name && buf.length > 20000) { idx(user).map[j.name + '|' + buf.length] = [s, j.mime]; idxSave(user); }
+    return added;
+  }
+  /* a saved file -> the text the page expects (a pointer is opened from its blob; null if the blob was cleared) */
+  function savedText(user, f) {
+    const t = raw(f);
+    if (t.startsWith('{"v":2,')) { let j; try { j = JSON.parse(t); } catch { return null; } if (!B.isPtr(j)) return t; const e = B.expand(file(user), j, b => lock.open(b)); return e ? JSON.stringify(e) : null; }
+    return t;
+  }
   /* 9 Dec 2026 (P1-4): removing a conversation also removes its messages, activity, saved thread and attachment files */
   const drop = (user, s, k) => {
     const t = s.threads[k]; delete s.threads[k]; if (!t) return;
@@ -66,7 +92,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   /* 9 Dec 2026 (audit P1-7, step 1): the big list file is written in the background and at most once every 5 s,
      not in full on every check - so the window and tray no longer freeze while it is saved. */
   const dirty = new Set(); let saveT = null, saving = false;
-  const saveLater = user => { dirty.add(user); if (!saveT) saveT = setTimeout(saveNow, 5000); };
+  const saveLater = user => { dirty.add(user); if (!saveT) saveT = setTimeout(saveNow, 30000); };   /* 1.8.7: was 5 s - a 68 MB file rewritten that often wore the disk */
   async function saveNow() {
     saveT = null; if (saving) { saveT = setTimeout(saveNow, 1000); return; } saving = true;
     try { for (const u of [...dirty]) { dirty.delete(u); const s = stores.get(u); if (!s) continue; const f = file(u, 'list.json');
@@ -80,7 +106,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
       const ids = new Set(threads.map(t => t.mailbox + '|' + t.gmail_thread_id)), of = o => Object.values(o).filter(x => ids.has(x.mailbox + '|' + x.gmail_thread_id));
       return JSON.stringify({ threads, messages: of(s.messages), activity: of(s.activity), mailboxes: s.mailboxes, history_days: s.history_days, now: s.now });
     }
-    try { return raw(keyOf(user, p)); } catch { return null; }
+    try { return savedText(user, keyOf(user, p)); } catch { return null; }
   };
 
   // Signed out or refused by the server: this person's saved mail is deleted from the PC.
@@ -146,7 +172,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
           if (p.action === 'list' || p.action === 'more') {
             if (p.action === 'more') { const s = store(user); s.reached = s.reached || {}; s.reached[p.box] = Math.min(s.reached[p.box] || p.before, p.before); saveLater(user); }
             merge(user, j, p.action === 'list' && !p.since); download(user, new URL(req.url), p.token, j, p.action === 'list' && !!p.since); }
-          else if (KEEP.has(p.action) && !j.partial) write(keyOf(user, p), Buffer.from(text));
+          else if (KEEP.has(p.action) && !j.partial) { if (BLOB_TYPES.has(p.action)) putBlob(user, keyOf(user, p), text); else write(keyOf(user, p), Buffer.from(text)); }
         }
       }
     } catch {}
@@ -165,7 +191,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   const fresh = q => { try { const m = fs.statSync(keyOf(q.user, q.p)).mtimeMs; return !q.stamp || m >= Date.parse(q.stamp); } catch { return false; } };
   const add = (q, front) => { const k = keyOf(q.user, q.p); if (waiting.has(k) || fresh(q)) return; waiting.add(k); q.k = k;
     q.est = q.p.action === 'attachment' ? (+q.size || 0) : 0; bytes.known += q.est;
-    if (front) hot.push(q); else cold.push(q); };
+    q.front = !!front; if (front) hot.push(q); else cold.push(q); };
   const left = () => hot.length + cold.length;
   function download(user, url, token, j, isNew) {
     const api = url.origin + url.pathname.replace(/\/rugs-mail(-list)?$/, '/rugs-mail');
@@ -192,14 +218,21 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
       const q = hot.length ? hot.shift() : cold.shift();
       waiting.delete(q.k); bytes.known -= q.est;
       if (fresh(q)) { done++; continue; }
+      /* 1.8.7: a file this PC already has (same name and size, e.g. the same PDF in a reply) is not downloaded again */
+      if (q.p.action === 'attachment' && q.size > 20000) { const hit = idx(q.user).map[q.p.name + '|' + q.size];
+        if (hit && fs.existsSync(B.blobPath(file(q.user), hit[0]))) { try { write(q.k, { v: 2, sha: hit[0], name: q.p.name, mime: hit[1], n: +q.size }); done++; continue; } catch {} } }
+      /* 1.8.7: older mail's attachments stop being saved ahead when this person's saved files reach the limit (they still open online) */
+      if (q.p.action === 'attachment' && !q.front && (blobBytes.get(q.user) || 0) >= budget()) { done++; continue; }
       try {
         const tok = tokens.get(q.user) || q.token;   // the newest sign-in, not the one from when the mail was queued
         const r = await net(new Request(q.api, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...q.p, token: tok }) }));
         if (r.status === 403 && /deactivated/i.test(await r.clone().text().catch(() => ''))) { wipe(q.user); continue; }
         if (r.status === 401) { refuse(h(tok), q.user); for (const L of [hot, cold]) for (let i = L.length - 1; i >= 0; i--) if (L[i].user === q.user) { waiting.delete(L[i].k); bytes.known -= L[i].est; L.splice(i, 1); } continue; }
         const text = await r.text();
-        if (r.ok && !gone.has(q.user)) { const j = JSON.parse(text); if (!j.error && !j.partial) { write(q.k, Buffer.from(text));
-          if (q.p.size) { const { size, ...plain } = q.p, pf = keyOf(q.user, plain); if (!fs.existsSync(pf)) write(pf, Buffer.from(text)); } }
+        if (r.ok && !gone.has(q.user)) { const j = JSON.parse(text); if (!j.error && !j.partial) {
+          if (q.p.action === 'attachment') { putBlob(q.user, q.k, text);
+            if (q.p.size) { const { size, ...plain } = q.p, pf = keyOf(q.user, plain); if (!fs.existsSync(pf)) { try { fs.copyFileSync(q.k, pf); } catch {} } } }
+          else write(q.k, Buffer.from(text)); }
           failsRow = 0;
           const n = Buffer.byteLength(text); bytes.done += n; bytes.windowBytes.push([Date.now(), n]);
           if (q.p.action === 'thread') bytes.threadAvg = Math.round(bytes.threadAvg * 0.9 + n * 0.1); }
@@ -213,14 +246,15 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   }
   /* what is left, in bytes: files we know the size of + mails at the average mail size seen so far */
   function progressNow() {
-    const n = left() + running; if (!n) return null;
+    const td = tidy.on ? { done: tidy.done, total: tidy.total, gbFreed: tidy.freed / 1073741824 } : null;
+    const n = left() + running; if (!n) return td ? { tidy: td } : null;
     const threadsLeft = hot.concat(cold).filter(q => q.p.action === 'thread').length;
     const remain = bytes.known + threadsLeft * bytes.threadAvg;
     const cut = Date.now() - 60000; bytes.windowBytes = bytes.windowBytes.filter(x => x[0] >= cut);
     const recentB = bytes.windowBytes.reduce((s, x) => s + x[1], 0), span = Math.max(5, Math.min(60, (Date.now() - Math.max(bytes.startAt, cut)) / 1000));
     const rate = recentB / span;                                                 // bytes per second over the last minute
     const minutes = rate > 0 ? Math.ceil(remain / rate / 60) : null;
-    return { done, total: done + n, newFirst: hot.length, mbDone: bytes.done / 1048576, mbTotal: (bytes.done + remain) / 1048576, minutes, working: userBusy() };
+    return { tidy: td, done, total: done + n, newFirst: hot.length, mbDone: bytes.done / 1048576, mbTotal: (bytes.done + remain) / 1048576, minutes, working: userBusy() };
   }
 
   /* 9 Dec 2026 (audit P0-5): files saved before 1.8.1 are locked once, slowly in the background (one file at a time) */
@@ -311,6 +345,56 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   }
   const prunePics = () => { try { const d = file('_img'); for (const n of fs.readdirSync(d)) { const f = path.join(d, n); try { if (Date.now() - fs.statSync(f).mtimeMs > PIC_DAYS) fs.rmSync(f, { force: true }); } catch {} } } catch {} };
 
+  /* 1.8.7: DISK LIMIT. Saved attachments of one person stop growing at 15 GB, and nothing more is saved ahead when the
+     drive has less than 10 GB free. Over the limit, the files not opened for the longest time are removed first (they
+     open again from the server when needed). New mail (last 2 days) is always saved. */
+  const GB = 1073741824, LIMIT = 15 * GB, KEEP_FREE = 10 * GB;
+  const freeBytes = () => { try { const f = fs.statfsSync(dir); return f.bavail * f.bsize; } catch { return Infinity; } };
+  const budget = () => (freeBytes() < KEEP_FREE ? 0 : LIMIT);
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const people = () => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory() && /^[0-9a-f]{16}$/.test(e.name)).map(e => e.name); } catch { return []; } };
+  async function blobList(u) { const out = [], root = file(u, '_blobs');
+    let ds; try { ds = await fs.promises.readdir(root, { withFileTypes: true }); } catch { return out; }
+    for (const d of ds) if (d.isDirectory()) { let fs2; try { fs2 = await fs.promises.readdir(path.join(root, d.name)); } catch { continue; }
+      for (const n of fs2) { if (!/^[0-9a-f]{64}$/.test(n)) continue; try { const st = await fs.promises.stat(path.join(root, d.name, n)); out.push({ f: path.join(root, d.name, n), size: st.size, t: st.mtimeMs }); } catch {} } }
+    return out; }
+  async function evict(u) {
+    const lim = Math.min(LIMIT, (blobBytes.get(u) || 0) + Math.max(0, freeBytes() - KEEP_FREE));
+    if ((blobBytes.get(u) || 0) <= lim) return 0;
+    const all = (await blobList(u)).sort((a, b) => a.t - b.t); let total = all.reduce((x, b) => x + b.size, 0), freed = 0;
+    for (const b of all) { if (total <= lim * 0.9) break; try { await fs.promises.rm(b.f, { force: true }); total -= b.size; freed += b.size; } catch {} }
+    blobBytes.set(u, total); if (freed) log('disk limit: removed ' + Math.round(freed / 1048576) + ' MB of least-used saved files for ' + u); return freed;
+  }
+  /* 1.8.7: one-time TIDY of what 1.8.6 and older saved: every old full copy is turned into one blob + pointer, the copies
+     the same file had in other mails become pointers to that one blob, and left-over .tmp / .corrupt files are removed.
+     Runs in the background, slower while the person works, safe to stop at any time (each file is swapped in one step). */
+  const tidy = { on: false, done: 0, total: 0, freed: 0 };
+  async function compact() {
+    if (tidy.on) return; tidy.on = true; tidy.freed = 0; const t0 = Date.now();
+    try {
+      for (const u of people()) blobBytes.set(u, (await blobList(u)).reduce((x, b) => x + b.size, 0));
+      const todo = [];
+      for (const u of people()) for (const ty of BLOB_TYPES) { let ns; try { ns = await fs.promises.readdir(file(u, ty)); } catch { continue; }
+        for (const n of ns) { const f = file(u, ty, n);
+          if (/\.(tmp|corrupt)$/.test(n)) { try { const st = await fs.promises.stat(f); if (Date.now() - st.mtimeMs > DAY) { await fs.promises.rm(f, { force: true }); tidy.freed += st.size; } } catch {} continue; }
+          if (n.endsWith('.json')) todo.push([u, f]); } }
+      for (const u of people()) for (const n of ['list.json.corrupt', 'list.json.tmp']) { const f = file(u, n); try { const st = await fs.promises.stat(f); if (Date.now() - st.mtimeMs > DAY) { await fs.promises.rm(f, { force: true }); tidy.freed += st.size; } } catch {} }
+      tidy.total = todo.length; tidy.done = 0;
+      for (const [u, f] of todo) {
+        if (gone.has(u)) { tidy.done++; continue; }
+        try { const st = await fs.promises.stat(f);
+          if (st.size > 1500) { const text = raw(f); if (!text.startsWith('{"v":2,')) { const added = putBlob(u, f, text, st.mtimeMs); const after = (await fs.promises.stat(f)).size; tidy.freed += st.size - after - added; } } } catch {}
+        tidy.done++;
+        await sleep(userBusy() ? 150 : 2);
+      }
+      for (const u of people()) tidy.freed += await evict(u);
+      log('tidy done: ' + tidy.total + ' saved files checked, ' + (tidy.freed / GB).toFixed(1) + ' GB freed in ' + Math.round((Date.now() - t0) / 60000) + ' min');
+    } catch (e) { log('tidy stopped: ' + (e && e.message || e)); }
+    finally { tidy.on = false; }
+  }
+  setTimeout(() => { compact().catch(() => {}); }, 90000);                    // 1.5 min after start, every start (quick when nothing is left to do)
+  setInterval(() => { for (const u of people()) evict(u).catch(() => {}); }, 6 * 3600000);
+
   forgetOld(); setTimeout(prunePics, 120000);
   return {
     handle(req) {
@@ -320,7 +404,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
       if (req.method === 'GET' && /^https?:/.test(req.url) && (/\bimage\//.test(req.headers.get('accept') || '') && !/text\/html/.test(req.headers.get('accept') || ''))) return pic(req);
       return net(req);
     },
-    flush, outbox, outboxItems, outboxRetry, outboxDelete, saveNow, migrate,
+    flush, outbox, outboxItems, outboxRetry, outboxDelete, saveNow, migrate, compact, tidyNow: () => ({ ...tidy }),
     signedIn: () => tokens.size > 0,
     saveAllNow() { clearTimeout(saveT); saveT = null; clearTimeout(checkedT); checkedT = null; try { write(file('checked.json'), checked); } catch {} for (const u of [...dirty]) { dirty.delete(u); const s = stores.get(u); if (s) try { write(file(u, 'list.json'), s); } catch {} } },   // on quit: written before the app closes
     idle: () => !busy,

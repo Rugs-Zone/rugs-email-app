@@ -94,9 +94,12 @@ function progress() {
   /* 1.8.5: Outlook-style - how many, MB of MB, time left (from the real speed of the last minute) */
   const mb = x => x >= 1024 ? (x / 1024).toFixed(1) + ' GB' : (x >= 10 ? Math.round(x) : x.toFixed(1)) + ' MB';
   const tl = m => m == null ? 'working out time left' : m < 1 ? 'less than a minute left' : m >= 60 ? 'about ' + Math.floor(m / 60) + ' h ' + (m % 60) + ' min left' : 'about ' + m + ' min left';
-  const text = p ? `Saving mail on this PC: ${p.done.toLocaleString('en-IN')} of ${p.total.toLocaleString('en-IN')} · ${mb(p.mbDone)} of ${mb(p.mbTotal)} · ${tl(p.minutes)}${p.working ? ' (slower while you work)' : ''}` : '';
+  const save = p && p.total ? `Saving mail on this PC: ${p.done.toLocaleString('en-IN')} of ${p.total.toLocaleString('en-IN')} · ${mb(p.mbDone)} of ${mb(p.mbTotal)} · ${tl(p.minutes)}${p.working ? ' (slower while you work)' : ''}` : '';
+  /* 1.8.7: the one-time clean-up of old duplicate copies shows how far it is and how much space it gave back */
+  const tidy = p && p.tidy && p.tidy.total ? `Making saved mail smaller: ${p.tidy.done.toLocaleString('en-IN')} of ${p.tidy.total.toLocaleString('en-IN')} · ${p.tidy.gbFreed.toFixed(1)} GB freed` : '';
+  const text = [save, tidy].filter(Boolean).join('  |  ');
   if (text === progressWas) return; progressWas = text;   // audit P2-1: nothing sent to the page while nothing changes
-  if (!upd) win.setProgressBar(p ? p.done / p.total : -1);
+  if (!upd) win.setProgressBar(p && p.total ? p.done / p.total : p && p.tidy && p.tidy.total ? p.tidy.done / p.tidy.total : -1);
   win.webContents.executeJavaScript(`(() => { let d = document.getElementById('rz-save'); const t = ${JSON.stringify(text)};
     if (!t) { if (d) d.remove(); return; }
     if (!d) { d = document.createElement('div'); d.id = 'rz-save'; d.style.cssText = 'position:fixed;right:12px;bottom:34px;z-index:9999;background:var(--brand,#0f6cbd);color:var(--onbrand,#fff);padding:3px 12px;border-radius:4px;font:12px Segoe UI,sans-serif;pointer-events:none;forced-color-adjust:auto'; document.body.appendChild(d); }
@@ -230,7 +233,7 @@ const BOOT = `(() => { /* the mail page writes its document again after loading 
   /* 1.8.5: LIVE DESKTOP PARTS - desk/live.js on the Rugs Email site, loaded only by this app (the browser never loads it).
      Fixes to the desktop look and buttons reach every PC with an ordinary push - no new version, no restart. A copy is kept
      on this PC by the offline store, so it also runs without internet. Only a file that starts with the agreed first line is run. */
-  try { window.RZ_DESK = '1.8.6'; fetch('/desk/live.js', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').then(t => { if (!t || !t.startsWith('/* rugs-desk-live')) return;
+  try { window.RZ_DESK = '1.8.7'; fetch('/desk/live.js', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').then(t => { if (!t || !t.startsWith('/* rugs-desk-live')) return;
     const s = document.createElement('script'); s.textContent = t; (document.head || document.documentElement).appendChild(s); }).catch(e => bad('live', e)); } catch (e) { bad('live', e); }
   tick(); })()`;
 function onPage(e, what, a, b) {
