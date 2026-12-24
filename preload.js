@@ -3,7 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 const send = (...a) => ipcRenderer.send('rz', ...a);
 contextBridge.exposeInMainWorld('rzDesktop', {
-  version: 1,
+  version: 2,   // 2: understands savedOnly (Work offline)
   ask: what => send('ask', String(what || '')),                         // 'file' | 'io' | 'pop' | 'outbox'
   unread: (n, png) => send('unread', Number(n) || 0, String(png || '')), // taskbar badge
   theme: dark => send('theme', !!dark),                                  // window buttons light / dark

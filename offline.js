@@ -31,7 +31,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     if (!stores.has(user)) stores.set(user, read(file(user, 'list.json')) || { threads: {}, messages: {}, activity: {}, mailboxes: [], now: 0 });
     return stores.get(user);
   };
-  const keyOf = (user, p) => { const { token, action, ...rest } = p; return file(user, action, h(JSON.stringify(rest, Object.keys(rest).sort())) + '.json'); };
+  const keyOf = (user, p) => { const { token, action, savedOnly, ...rest } = p; return file(user, action, h(JSON.stringify(rest, Object.keys(rest).sort())) + '.json'); };
   /* 1.8.7 (15 Dec 2026): attachments and pictures inside mails are kept ONCE per person (blobs.js). A mail's own file is
      only a pointer. Same file in 40 mails = 1 copy. Already-saved files are reused without downloading them again. */
   const B = require('./blobs');
@@ -151,6 +151,9 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     if (p.action === 'logout') { wipe(user); delete sessions[tk]; write(file('sessions.json'), sessions); return send(); }
     const may = user && fresh3(user);   // saved copy may be shown
     if (may && KEEP_FIRST.has(p.action)) { const c = saved(user, p); if (c) return reply(c); }
+    /* Work offline: only what is saved on this PC, never the internet */
+    if (p.savedOnly) { const c = may && KEEP.has(p.action) ? saved(user, p) : null;
+      return reply(c || JSON.stringify({ error: 'Working offline - this is not saved on this PC. Press Go online to get it.' })); }
     // Open from this PC straight away. The server is asked quietly; the app's next check brings the changes.
     if (may && p.action === 'list' && !p.since) {
       const c = saved(user, p);
