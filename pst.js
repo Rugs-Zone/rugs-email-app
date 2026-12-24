@@ -23,10 +23,11 @@ function prepare(dir, token, mailbox, work, keyHex) {
     const full = threads[k].find(x => x.gmail_id === m.gmail_id && !x.light);
     if (!full) short++;
     const atts = [];
-    for (const a of m.attachments || []) {
+    const list86 = m.attachments || m.att || [];   /* bug 86: saved mail carries them as att */
+    for (const a of list86) {
       if (!a || !a.name) continue;
       /* 9 Dec 2026 (audit P0-6): same name twice in one mail -> each file by its own size (as offline.js saves it) */
-      const plain = { mailbox: m.mailbox, gmailId: m.gmail_id, name: a.name }, dup = a.size && (m.attachments || []).filter(x => x && x.name === a.name).length > 1;
+      const plain = { mailbox: m.mailbox, gmailId: m.gmail_id, name: a.name }, dup = a.size && list86.filter(x => x && x.name === a.name).length > 1;
       const got = (dup && read(key(dir, user, 'attachment', { ...plain, size: a.size }))) || read(key(dir, user, 'attachment', plain));
       /* 1.8.7: a saved attachment may be a pointer to the one shared copy (blobs.js) */
       if (got && got.v === 2) { const e = require('./blobs').expand(path.join(dir, user), got, b => lock.open(b)); if (e) Object.assign(got, e); }
@@ -51,7 +52,7 @@ function freeBytes(p) { try { const s = fs.statfsSync(p); return s.bavail * s.bs
 function needBytes(dir, token, mailbox) {
   const user = (read(path.join(dir, 'sessions.json')) || {})[h(token)], list = user && read(path.join(dir, user, 'list.json'));
   if (!list) return 0; const mine = String(mailbox).toLowerCase(); let n = 0;
-  for (const m of Object.values(list.messages)) if (String(m.mailbox).toLowerCase() === mine) { n += 20000; for (const a of m.attachments || []) n += Number(a && a.size) || 0; }
+  for (const m of Object.values(list.messages)) if (String(m.mailbox).toLowerCase() === mine) { n += 20000; for (const a of m.attachments || m.att || []) n += Number(a && a.size) || 0; }
   return n * 2 + 200 * 1048576;   // attachments copied once for Outlook + the PST itself, plus 200 MB room
 }
 function prepareInBackground(dir, token, mailbox, work, keyHex) {

@@ -44,7 +44,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   function putBlob(user, f, text, mtime) {
     let j; try { j = JSON.parse(text); } catch { write(f, Buffer.from(text)); return Buffer.byteLength(text); }
     if (!j || typeof j.b64 !== 'string' || !j.b64) { write(f, Buffer.from(text)); return Buffer.byteLength(text); }
-    const buf = Buffer.from(j.b64, 'base64'), s = B.sha(buf), bf = B.blobPath(file(user), s);
+    const buf = Buffer.from(j.b64, 'base64'), s = B.sha(buf), bf = B.blobPath(file(user), s); recent.add(s);
     let added = 0;
     if (!fs.existsSync(bf)) { const packed = B.pack(buf, j.mime); write(bf, packed); added = packed.length; blobBytes.set(user, (blobBytes.get(user) || 0) + added); }
     if (mtime) { try { const st = fs.statSync(bf); if (st.mtimeMs < mtime) fs.utimesSync(bf, new Date(mtime), new Date(mtime)); } catch {} }
@@ -58,12 +58,25 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     if (t.startsWith('{"v":2,')) { let j; try { j = JSON.parse(t); } catch { return null; } if (!B.isPtr(j)) return t; const e = B.expand(file(user), j, b => lock.open(b)); return e ? JSON.stringify(e) : null; }
     return t;
   }
+  /* bug 104: a saved file leaves the PC when the last mail that had it is removed */
+  const atts = m => m.attachments || m.att || [];                            // the desktop app gets them as att
+  const doomed = new Map(), recent = new Set(); let sweepT = null;
+  const forget = (user, f) => { try { if (fs.statSync(f).size < 1500) { const j = JSON.parse(raw(f)); if (B.isPtr(j)) { if (!doomed.has(user)) doomed.set(user, new Set()); doomed.get(user).add(j.sha); } } } catch {} fs.rmSync(f, { force: true }); };
+  async function sweep() {
+    sweepT = null; recent.clear();
+    for (const [user, shas] of [...doomed]) { doomed.delete(user);
+      for (const type of BLOB_TYPES) { let names = []; try { names = await fs.promises.readdir(file(user, type)); } catch {}
+        for (const n of names) { if (!shas.size) break; const f = file(user, type, n);
+          try { if ((await fs.promises.stat(f)).size < 1500) { const j = JSON.parse(raw(f)); if (B.isPtr(j)) shas.delete(j.sha); } } catch {} } }
+      for (const s of shas) if (!recent.has(s)) try { const bf = B.blobPath(file(user), s), size = fs.statSync(bf).size; fs.rmSync(bf, { force: true }); blobBytes.set(user, Math.max(0, (blobBytes.get(user) || 0) - size)); } catch {} }
+  }
   /* 9 Dec 2026 (P1-4): removing a conversation also removes its messages, activity, saved thread and attachment files */
   const drop = (user, s, k) => {
     const t = s.threads[k]; delete s.threads[k]; if (!t) return;
     const same = x => x.mailbox + '|' + x.gmail_thread_id === k;
     for (const [mk, m] of Object.entries(s.messages)) if (same(m)) {
-      for (const a of m.attachments || []) if (a && a.name) { const ap = attP(m, a), { size, ...plain } = ap; for (const q of size ? [ap, plain] : [plain]) { try { fs.rmSync(keyOf(user, q), { force: true }); } catch {} } }
+      for (const a of atts(m)) if (a && a.name) { const ap = attP(m, a), { size, ...plain } = ap; for (const q of size ? [ap, plain] : [plain]) forget(user, keyOf(user, q)); }
+      if (!sweepT) sweepT = setTimeout(() => sweep().catch(e => log('sweep: ' + e.message)), delay);
       delete s.messages[mk];
     }
     for (const [ak, a] of Object.entries(s.activity)) if (same(a)) delete s.activity[ak];
@@ -72,8 +85,8 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   /* 9 Dec 2026 (audit P0-6): two files of the same name in one mail are saved apart, by size (the server picks by size too).
      A name used once keeps its old key, so nothing already saved is downloaded again. */
   const attP = (m, a) => { const p = { action: 'attachment', mailbox: m.mailbox, gmailId: m.gmail_id, name: a.name };
-    if (a.size && (m.attachments || []).filter(x => x && x.name === a.name).length > 1) p.size = a.size; return p; };
-  const merge = (user, j, full) => {
+    if (a.size && atts(m).filter(x => x && x.name === a.name).length > 1) p.size = a.size; return p; };
+  const merge = (user, j, full, check) => {   /* bug 75: only a normal check changes the sync details */
     const s = store(user);
     if (full && (j.threads || []).length) {   // a mail that moved away from this person must not stay on the PC list
       const got = new Set(j.threads.map(t => t.mailbox + '|' + t.gmail_thread_id)), oldest = Math.min(...j.threads.map(t => Date.parse(t.last_msg_at) || Date.now()));
@@ -84,9 +97,9 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     for (const t of j.threads || []) s.threads[t.mailbox + '|' + t.gmail_thread_id] = t;
     for (const m of j.messages || []) s.messages[m.mailbox + '|' + m.gmail_id] = m;
     for (const a of j.activity || []) s.activity[[a.mailbox, a.gmail_thread_id, a.at, a.kind, a.user_id].join('|')] = a;
-    if (j.mailboxes) s.mailboxes = j.mailboxes;
-    if (j.history_days) s.history_days = j.history_days;
-    if (j.now) s.now = j.now;
+    if (check && j.mailboxes) s.mailboxes = j.mailboxes;
+    if (check && j.history_days) s.history_days = j.history_days;
+    if (check && j.now) s.now = j.now;
     saveLater(user);
   };
   /* 9 Dec 2026 (audit P1-7, step 1): the big list file is written in the background and at most once every 5 s,
@@ -102,7 +115,12 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   const saved = (user, p) => {
     if (p.action === 'list' || p.action === 'more') {
       const s = store(user); if (!Object.keys(s.threads).length) return null;
-      const threads = Object.values(s.threads).filter(t => p.action === 'list' || Date.parse(t.last_msg_at) < p.before);
+      let threads = Object.values(s.threads);
+      if (p.action === 'more') {   /* bug 61: only the asked mailbox, one page, newest first */
+        const box = String(p.box || '').toLowerCase();
+        threads = threads.filter(t => Date.parse(t.last_msg_at) < p.before && (!box || String(t.mailbox).toLowerCase() === box))
+          .sort((a, b) => Date.parse(b.last_msg_at) - Date.parse(a.last_msg_at)).slice(0, Number(p.limit) || 500);
+      }
       const ids = new Set(threads.map(t => t.mailbox + '|' + t.gmail_thread_id)), of = o => Object.values(o).filter(x => ids.has(x.mailbox + '|' + x.gmail_thread_id));
       return JSON.stringify({ threads, messages: of(s.messages), activity: of(s.activity), mailboxes: s.mailboxes, history_days: s.history_days, now: s.now });
     }
@@ -137,7 +155,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     if (may && p.action === 'list' && !p.since) {
       const c = saved(user, p);
       if (c) {
-        send().then(async r => { if (r.status === 403 && /deactivated/i.test(await r.clone().text().catch(() => ''))) wipe(user); else if (r.status === 401) refuse(tk, user); else if (r.ok) { const j = await r.json(); if (!j.error) { ok(user); merge(user, j, true); download(user, new URL(req.url), p.token, j); } } }).catch(() => {});
+        send().then(async r => { if (r.status === 403 && /deactivated/i.test(await r.clone().text().catch(() => ''))) wipe(user); else if (r.status === 401) refuse(tk, user); else if (r.ok) { const j = await r.json(); if (!j.error) { ok(user); merge(user, j, true, true); download(user, new URL(req.url), p.token, j); } } }).catch(() => {});
         return reply(c);
       }
     }
@@ -171,7 +189,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
         if (user) {
           if (p.action === 'list' || p.action === 'more') {
             if (p.action === 'more') { const s = store(user); s.reached = s.reached || {}; s.reached[p.box] = Math.min(s.reached[p.box] || p.before, p.before); saveLater(user); }
-            merge(user, j, p.action === 'list' && !p.since); download(user, new URL(req.url), p.token, j, p.action === 'list' && !!p.since); }
+            merge(user, j, p.action === 'list' && !p.since, p.action === 'list'); download(user, new URL(req.url), p.token, j, p.action === 'list' && !!p.since); }
           else if (KEEP.has(p.action) && !j.partial) { if (BLOB_TYPES.has(p.action)) putBlob(user, keyOf(user, p), text); else write(keyOf(user, p), Buffer.from(text)); }
         }
       }
@@ -220,7 +238,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
       if (fresh(q)) { done++; continue; }
       /* 1.8.7: a file this PC already has (same name and size, e.g. the same PDF in a reply) is not downloaded again */
       if (q.p.action === 'attachment' && q.size > 20000) { const hit = idx(q.user).map[q.p.name + '|' + q.size];
-        if (hit && fs.existsSync(B.blobPath(file(q.user), hit[0]))) { try { write(q.k, { v: 2, sha: hit[0], name: q.p.name, mime: hit[1], n: +q.size }); done++; continue; } catch {} } }
+        if (hit && fs.existsSync(B.blobPath(file(q.user), hit[0]))) { recent.add(hit[0]); try { write(q.k, { v: 2, sha: hit[0], name: q.p.name, mime: hit[1], n: +q.size }); done++; continue; } catch {} } }
       /* 1.8.7: older mail's attachments stop being saved ahead when this person's saved files reach the limit (they still open online) */
       if (q.p.action === 'attachment' && !q.front && (blobBytes.get(q.user) || 0) >= budget()) { done++; continue; }
       try {
@@ -273,12 +291,13 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   let flushing = false;
   async function flush(notify = () => {}) {
     if (flushing) return; flushing = true;
+    try {   /* bug 37: whatever goes wrong, the next round must still run */
     /* 9 Dec 2026 (P1-2): a mail still marked .sending was cut off mid-send - it may have gone, so it is never sent again by itself */
     for (const n of (() => { try { return fs.readdirSync(file('outbox')).filter(x => x.endsWith('.sending')); } catch { return []; } })()) {
-      const m = read(file('outbox', n)); if (m) { write(file('outbox-failed', n.replace(/\.sending$/, '')), { ...m, problem: 'the app closed while sending - check Sent before sending again' }); notify(`Outbox mail "${m.p.subject}": check Sent before sending again`); }
-      fs.rmSync(file('outbox', n), { force: true });
+      try { const m = read(file('outbox', n)); if (m) { write(file('outbox-failed', n.replace(/\.sending$/, '')), { ...m, problem: 'sending was interrupted - check Sent before sending again' }); notify(`Outbox mail "${m.p.subject}": check Sent before sending again`); }
+      fs.rmSync(file('outbox', n), { force: true }); } catch (e) { log('outbox: ' + e.message); }
     }
-    for (const name of list('outbox')) {
+    for (const name of list('outbox')) { try {
       const f0 = file('outbox', name), m = read(f0); if (!m) continue;
       const token = (m.user && tokens.get(m.user)) || m.p.token;   // older Outbox files still carry one
       if (!token) continue;                                          // wait until the person has signed in on this run
@@ -288,14 +307,17 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
         const r = await net(new Request(m.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...m.p, token }) }));
         /* 9 Dec 2026 (audit P1-3): sign-in ended - the mail stays in the Outbox and goes after the next sign-in */
         if (r.status === 401) { if (m.user) tokens.delete(m.user); try { fs.renameSync(f, f0); } catch {} continue; }
+        /* bug 38: today's WhatsApp code not yet typed - the mail waits, it has not failed */
+        if (r.status === 423) { try { fs.renameSync(f, f0); } catch {} continue; }
         const j = await r.json().catch(() => ({}));
         if (!r.ok || j.error) problem = j.error || 'server error ' + r.status;
+        else if (!j.messageId) problem = 'the server answer could not be read - check Sent before sending again';   /* bug 36 */
       } catch (e) { if (NOT_SENT.test(String(e.message))) { try { fs.renameSync(f, f0); } catch {} break; } problem = 'connection broke, check Sent before sending again'; }
       if (problem) { write(file('outbox-failed', name), { ...m, problem }); notify(`Outbox mail "${m.p.subject}" not sent: ${problem}`); }
       else notify(`Outbox mail "${m.p.subject}" sent`);
       fs.rmSync(f, { force: true });
-    }
-    flushing = false;
+    } catch (e) { log('outbox: ' + e.message); } }
+    } finally { flushing = false; }
   }
   const outbox = () => ['outbox', 'outbox-failed'].flatMap(d => list(d).map(n => read(file(d, n))).filter(Boolean)
     .map(m => `${d === 'outbox' ? 'Waiting' : 'NOT SENT'}: ${m.p.subject || '(no subject)'}  to  ${m.p.to}${m.problem ? '  (' + m.problem + ')' : ''}`));
