@@ -13,6 +13,7 @@
     "files": [
       "main.js",
       "offline.js",
+      "lowpower.js",
       "icon.png",
       "ui.js",
       "pst.js",
