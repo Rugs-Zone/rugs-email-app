@@ -9,7 +9,7 @@ const NOT_SENT = /ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST, GET, OPTIONS' };
 
 const DAY = 86400000, CHECK_EVERY = 3 * DAY, FORGET_AFTER = 14 * DAY;
-module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: userBusy = () => false, lock = require('./seal').seal(null), log = () => {} }) {
+module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: userBusy = () => false, low = false, resumeMs = 10000, lock = require('./seal').seal(null), log = () => {} }) {
   const file = (...p) => path.join(dir, ...p);
   /* 9 Dec 2026 (audit P0-5): every saved file is locked with this PC user's key (seal.js); old plain files still open */
   const raw = f => lock.open(fs.readFileSync(f)).toString('utf8');
@@ -105,7 +105,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
   /* 9 Dec 2026 (audit P1-7, step 1): the big list file is written in the background and at most once every 5 s,
      not in full on every check - so the window and tray no longer freeze while it is saved. */
   const dirty = new Set(); let saveT = null, saving = false;
-  const saveLater = user => { dirty.add(user); if (!saveT) saveT = setTimeout(saveNow, 30000); };   /* 1.8.7: was 5 s - a 68 MB file rewritten that often wore the disk */
+  const saveLater = user => { dirty.add(user); if (!saveT) saveT = setTimeout(saveNow, LOW ? 120000 : 30000); };   /* 1.8.7: was 5 s - a 68 MB file rewritten that often wore the disk */
   async function saveNow() {
     saveT = null; if (saving) { saveT = setTimeout(saveNow, 1000); return; } saving = true;
     try { for (const u of [...dirty]) { dirty.delete(u); const s = stores.get(u); if (!s) continue; const f = file(u, 'list.json');
@@ -225,8 +225,12 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     cold.sort((x, y) => (Date.parse(y.stamp || 0) || 0) - (Date.parse(x.stamp || 0) || 0));
     run();
   }
-  const width = () => userBusy() ? 1 : 4;              // how many at once
-  const gap = () => userBusy() ? 600 : 80;             // pause between two files of one worker (ms)
+  /* 30 Dec 2026 LOW-POWER (weak PCs): while the person works nothing is saved ahead (0 workers); when the PC is idle only 1 worker, slowly.
+     The normal PC keeps 1 while busy and 4 when idle. Nothing is dropped: the waiting list stays and starts again by itself. */
+  let LOW = !!low;
+  const width = () => LOW ? (userBusy() ? 0 : 1) : userBusy() ? 1 : 4;              // how many at once
+  const gap = () => LOW ? (userBusy() ? 3000 : 400) : userBusy() ? 600 : 80;       // pause between two files of one worker (ms)
+  setInterval(() => { if (LOW && left() && !running && !userBusy()) run(); }, resumeMs).unref();   // paused workers start again when the PC is free
   function run() {
     if (!bytes.startAt && left()) bytes.startAt = Date.now();
     busy = left() > 0 || running > 0;
@@ -353,7 +357,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
      broken line the mail still shows it instead of a broken box (Shubham / Jatin, 9 Dec). The saved copy is used first
      (pictures in a sent mail do not change), up to 5 MB each; pictures not shown for 60 days are removed. Nothing is
      fetched for mails nobody opened (some pictures tell the sender that the mail was read). */
-  const PIC_MAX = 5 * 1048576, PIC_DAYS = 60 * DAY;
+  const PIC_MAX = (low ? 2 : 5) * 1048576, PIC_DAYS = (low ? 14 : 60) * DAY;
   async function pic(req) {
     const f = file('_img', h(req.url));
     try { const b = lock.open(fs.readFileSync(f)); const t = read(f + '.type'); try { const n = new Date(); fs.utimesSync(f, n, n); } catch {}
@@ -417,10 +421,10 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     } catch (e) { log('tidy stopped: ' + (e && e.message || e)); }
     finally { tidy.on = false; }
   }
-  setTimeout(() => { compact().catch(() => {}); }, 90000);                    // 1.5 min after start, every start (quick when nothing is left to do)
+  setTimeout(() => { compact().catch(() => {}); }, low ? 300000 : 90000);                    // 1.5 min after start, every start (quick when nothing is left to do)
   setInterval(() => { for (const u of people()) evict(u).catch(() => {}); }, 6 * 3600000);
 
-  forgetOld(); setTimeout(prunePics, 120000);
+  forgetOld(); setTimeout(prunePics, low ? 600000 : 120000);
   return {
     handle(req) {
       const host = new URL(req.url).host;
@@ -432,6 +436,7 @@ module.exports = function ({ dir, apiHost, siteHost, net, delay = 1500, busy: us
     flush, outbox, outboxItems, outboxRetry, outboxDelete, saveNow, migrate, compact, tidyNow: () => ({ ...tidy }),
     signedIn: () => tokens.size > 0,
     saveAllNow() { clearTimeout(saveT); saveT = null; clearTimeout(checkedT); checkedT = null; try { write(file('checked.json'), checked); } catch {} for (const u of [...dirty]) { dirty.delete(u); const s = stores.get(u); if (s) try { write(file(u, 'list.json'), s); } catch {} } },   // on quit: written before the app closes
+    setLow: v => { LOW = !!v; if (!LOW) run(); }, isLow: () => LOW,
     idle: () => !busy,
     progress: progressNow
   };

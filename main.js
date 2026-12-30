@@ -5,6 +5,11 @@ const LOOK = require('./ui').JS;
 const TEST = k => !app.isPackaged && process.env[k];   // test addresses never work in the installed app
 const URL_ = TEST('RUGS_URL') || 'https://www.rugserp.com/mail.html';
 const ORIGIN = new URL(URL_).origin;
+/* 30 Dec 2026 LOW-POWER MODE: on by itself when this PC has 4.5 GB RAM or less, or 2 cores or fewer (lowpower.js). The person can switch it off
+   in Rugs Email (Speed booster). Chromium switches must be set before the app is ready, so they take effect at the next start. */
+const LP = require('./lowpower');
+let LOW = LP.detect({ mode: LP.readMode(app.getPath('userData')) });
+if (LOW.low) { app.disableHardwareAcceleration(); for (const [k, v] of LP.SWITCHES) v === undefined ? app.commandLine.appendSwitch(k) : app.commandLine.appendSwitch(k, v); }
 const ICON = path.join(__dirname, 'icon.png');
 const API_HOST = TEST('RUGS_API_HOST') || 'mail-api.rugserp.com';
 const DATA = () => path.join(app.getPath('userData'), 'Mail');
@@ -35,7 +40,7 @@ function create() {
   const onScreen = b => b && screen.getAllDisplays().some(d => b.x < d.bounds.x + d.bounds.width && b.x + b.width > d.bounds.x && b.y < d.bounds.y + d.bounds.height && b.y + b.height > d.bounds.y);
   if (!onScreen(bounds)) bounds = null;
   win = new BrowserWindow({ width: 1280, height: 800, ...(bounds ? { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height } : {}), icon: ICON, autoHideMenuBar: true, titleBarStyle: 'hidden', titleBarOverlay: { color: '#f0f0f0', symbolColor: '#222222', height: 40 }, show: !process.argv.includes('--hidden'),
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false, preload: path.join(__dirname, 'preload.js') } });
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false, spellcheck: !LOW.low, preload: path.join(__dirname, 'preload.js') } });
   win.webContents.on('before-input-event', (e, i) => { if (i.type === 'keyDown' && i.key === 'F9') receive(); });
   // Screen fit: full window, and slightly smaller text on small or scaled laptop screens. Ctrl +, Ctrl -, Ctrl 0 change it.
   const fs = require('fs'), zf = path.join(app.getPath('userData'), 'zoom.txt');
@@ -143,6 +148,7 @@ const READ = `(() => { const t = typeof openId !== 'undefined' && openId && T_(o
     return '<section><b>' + e(m.from) + '</b> <small>' + e(m.email) + ' · ' + e(new Date(m.at).toLocaleString('en-IN')) + '</small><br><small>To: ' + e(m.to) + (m.cc ? ' · Cc: ' + e(m.cc) : '') + '</small>'
       + '<iframe sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcdoc="' + e('<base target="_blank"><style>body{font:14px Segoe UI,sans-serif}img{max-width:100%}</style>' + body) + '"></iframe></section>'; }).reverse().join('') }; })()`;
 let popN = 0;
+let popW = null;
 async function popOut() {
   /* 9 Dec 2026 (P1-14): wait until the double-clicked mail is the open one (up to 4 s), not a fixed 900 ms */
   const id0 = await win.webContents.executeJavaScript('typeof openId !== "undefined" ? openId : null').catch(() => null);
@@ -152,7 +158,8 @@ async function popOut() {
   const fs = require('fs'), f = path.join(app.getPath('temp'), `rugs-mail-${process.pid}-${++popN}.html`);
   const title = m.sub.replace(/&/g, '&amp;').replace(/</g, '&lt;');
   fs.writeFileSync(f, `<!doctype html><meta charset="utf-8"><title>${title}</title><style>body{font:14px Segoe UI,sans-serif;margin:16px;color:#1b1b1b}h2{font-size:18px}section{border:1px solid #ddd;border-radius:8px;padding:12px;margin-bottom:12px}iframe{width:100%;height:60vh;border:0;margin-top:8px;resize:vertical}</style><h2>${title}</h2>${m.html}`);
-  const w = new BrowserWindow({ width: 820, height: 700, icon: ICON, autoHideMenuBar: true, webPreferences: { javascript: false, sandbox: true, contextIsolation: true } });
+  if (LOW.low && popW && !popW.isDestroyed()) popW.close();   // low-power: no extra windows piling up
+  const w = popW = new BrowserWindow({ width: 820, height: 700, icon: ICON, autoHideMenuBar: true, webPreferences: { javascript: false, sandbox: true, contextIsolation: true } });
   const out = u => { if (/^(https?|mailto):/i.test(u)) shell.openExternal(u); };
   w.webContents.setWindowOpenHandler(({ url }) => { out(url); return { action: 'deny' }; });
   w.webContents.on('will-navigate', (e, u) => { e.preventDefault(); out(u); });
@@ -242,6 +249,7 @@ function onPage(e, what, a, b) {
   else if (what === 'unread') { if (a === last) return; last = a;
     try { win.setOverlayIcon(a && b ? nativeImage.createFromDataURL(b) : null, a ? a + ' unread' : ''); tray.setToolTip(a ? `Rugs Email - ${a} unread` : 'Rugs Email'); } catch (x) { log('badge: ' + x.message); } }
   else if (what === 'theme') { try { win.setTitleBarOverlay(a ? { color: '#1f1f1f', symbolColor: '#eeeeee' } : { color: '#f0f0f0', symbolColor: '#222222' }); } catch {} }
+  else if (what === 'lowmode') { const m = a === 'on' || a === 'off' ? a : 'auto'; LP.writeMode(app.getPath('userData'), m); LOW = LP.detect({ mode: m }); try { store.setLow(LOW.low); } catch {} log('low-power mode: ' + (LOW.low ? 'on' : 'off') + ' (' + LOW.why + ')'); }
   else if (what === 'log') log('page: ' + a);
 }
 
@@ -311,14 +319,14 @@ else {
     keyHex = k.key ? k.key.toString('hex') : '';
     const busyNow = () => { try { return !!(win && win.isVisible() && win.isFocused() && powerMonitor.getSystemIdleTime() < 60); } catch { return false; } };
     store = require('./offline')({ dir: DATA(), apiHost: API_HOST, siteHost: new URL(URL_).host, net: r => net.fetch(r, { bypassCustomProtocolHandlers: true, duplex: 'half' }),
-      busy: busyNow, lock: S.seal(k.key), log });
-    setTimeout(() => store.migrate().catch(e => log('lock old files: ' + e.message)), 60000);
-    ipcMain.on('rz', onPage); ipcMain.handle('outbox', onOutbox);
+      busy: busyNow, low: LOW.low, lock: S.seal(k.key), log });
+    setTimeout(() => store.migrate().catch(e => log('lock old files: ' + e.message)), LOW.low ? 300000 : 60000);
+    ipcMain.on('rz', onPage); ipcMain.on('rz-low', e => { e.returnValue = { on: !!LOW.low, auto: !!LOW.auto, why: LOW.why }; }); ipcMain.handle('outbox', onOutbox);
     for (const scheme of ['https', 'http']) protocol.handle(scheme, r => store.handle(r));
     create(); watch(); makeTray(); makeMenu();
     /* audit P1-22 (light/dark window buttons), the unread badge, the desktop look and the File / Send-Receive / New window
        buttons now arrive through BOOT + preload.js (audit P2-1, P2-2). Only the Outbox (file check) and saving progress keep a slow timer. */
-    powerMonitor.on('resume', () => setTimeout(() => { store.flush(note); receive(); }, 5000));   /* 9 Dec 2026 (audit P2-7) */ setInterval(() => store.flush(note), 30000); setInterval(progress, 3000);
+    powerMonitor.on('resume', () => setTimeout(() => { store.flush(note); receive(); }, 5000));   /* 9 Dec 2026 (audit P2-7) */ setInterval(() => store.flush(note), LOW.low ? 60000 : 30000); setInterval(progress, LOW.low ? 10000 : 3000);
     if (app.isPackaged) { // new app versions: downloaded quietly, installed when the app is quit
       const { autoUpdater } = require('electron-updater');
       /* 1.8.6: show the download of a new version, like Outlook - in the status bar, on the taskbar button and in the tray */

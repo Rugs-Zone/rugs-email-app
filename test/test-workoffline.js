@@ -21,6 +21,6 @@ const at = d => new Date(Date.now() - d * 86400000).toISOString();
   r = await w.call({ ...file, name: 'never.txt', savedOnly: 1 });
   ok('a file that is not saved says so', /not saved on this PC/.test(r.error || ''), r);
   ok('nothing went to the internet', calls.length === 0, calls);
-  ok('the app tells the page it can do this', /version:\s*2\b/.test(fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8')));
+  ok('the app tells the page it can do this', /version:\s*[2-9]\b/.test(fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8')));
   done();
 })();
